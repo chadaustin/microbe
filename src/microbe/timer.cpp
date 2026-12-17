@@ -2,8 +2,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <inttypes.h>
-#include <iterator>
+#include <limits>
 #include <stdio.h>
 #include <time.h>
 
@@ -14,11 +15,16 @@
 namespace {
 
 int64_t std_steady_clock() {
-  return std::chrono::steady_clock::now().time_since_epoch().count();
+  using namespace std::chrono;
+  return duration_cast<nanoseconds>(steady_clock::now().time_since_epoch())
+      .count();
 }
 
 int64_t std_high_resolution_clock() {
-  return std::chrono::high_resolution_clock::now().time_since_epoch().count();
+  using namespace std::chrono;
+  return duration_cast<nanoseconds>(
+             high_resolution_clock::now().time_since_epoch())
+      .count();
 }
 
 int64_t unix_monotonic_clock() {
@@ -28,7 +34,7 @@ int64_t unix_monotonic_clock() {
     perror("clock_gettime(CLOCK_MONOTONIC) failed");
     abort();
   }
-  return 1000000000 * ts.tv_sec + ts.tv_nsec;
+  return 1000000000ll * ts.tv_sec + ts.tv_nsec;
 }
 
 int64_t unix_monotonic_clock_raw() {
@@ -38,29 +44,32 @@ int64_t unix_monotonic_clock_raw() {
     perror("clock_gettime(CLOCK_MONOTONIC_RAW) failed");
     abort();
   }
-  return 1000000000 * ts.tv_sec + ts.tv_nsec;
+  return 1000000000ll * ts.tv_sec + ts.tv_nsec;
 }
 
 // TODO: QueryPerformanceCounter
 
-struct Timer {
-  const char *name;
-  int64_t (*fn)();
+struct Candidate {
+  microbe::Timer timer;
+  bool steady;
 };
 
-constexpr Timer gTimers[] = {
-    {"std_steady_clock", std_steady_clock},
-    {"std_high_resolution_clock", std_high_resolution_clock},
-    {"unix_monotonic_clock", unix_monotonic_clock},
-    {"unix_monotonic_clock_raw", unix_monotonic_clock_raw},
+constexpr Candidate gTimers[] = {
+    {{"std_steady_clock", std_steady_clock}, true},
+    {{"std_high_resolution_clock", std_high_resolution_clock},
+     std::chrono::high_resolution_clock::is_steady},
+    {{"unix_monotonic_clock", unix_monotonic_clock}, true},
+    {{"unix_monotonic_clock_raw", unix_monotonic_clock_raw}, true},
 };
 
-void evaluateTimer(const Timer &timer) {
+int64_t evaluateTimer(const Candidate &candidate) {
+  const auto &timer = candidate.timer;
   printf("evaluating timer: %s\n", timer.name);
 
-  // If all of the values in 10000 entries are identical, the timer's precision
-  // is worse than one microsecond, even if it can be evaluated in one cycle at 10
-  // GHz.
+  // A clock can be cheap to read and still have coarse resolution. For
+  // example, 10,000 identical readings span about a microsecond even at one
+  // read per cycle on a 10 GHz CPU. A zero median between adjacent readings
+  // disqualifies a candidate for timing individual iterations.
   constexpr size_t N = 10000;
   constexpr int64_t Limit =
       1000000000ll; // Spend no longer than one second evaluating the timer.
@@ -68,14 +77,14 @@ void evaluateTimer(const Timer &timer) {
   int64_t *out = times;
   do {
     static_assert(N % 8 == 0);
-    out[0] = timer.fn();
-    out[1] = timer.fn();
-    out[2] = timer.fn();
-    out[3] = timer.fn();
-    out[4] = timer.fn();
-    out[5] = timer.fn();
-    out[6] = timer.fn();
-    out[7] = timer.fn();
+    out[0] = timer.now();
+    out[1] = timer.now();
+    out[2] = timer.now();
+    out[3] = timer.now();
+    out[4] = timer.now();
+    out[5] = timer.now();
+    out[6] = timer.now();
+    out[7] = timer.now();
     out += 8;
   } while (out < times + N && out[-1] < times[0] + Limit);
   size_t count = out - times;
@@ -89,25 +98,26 @@ void evaluateTimer(const Timer &timer) {
   }
 
   int64_t durations[N - 1];
-  for (size_t i = 0; i < N - 1; ++i) {
+  for (size_t i = 0; i < count - 1; ++i) {
     durations[i] = times[i + 1] - times[i];
   }
-  std::sort(durations, std::end(durations));
+  std::sort(durations, durations + count - 1);
   auto minimum = durations[0];
-  auto median = durations[N / 2];
+  auto median = durations[(count - 1) / 2];
 
-  printf("  evaluated %" PRId64 " in %" PRId64 " ns\n", count,
+  printf("  evaluated %zu in %" PRId64 " ns\n", count,
          times[count - 1] - times[0]);
   printf("  minimum: %" PRId64 " ns\n", minimum);
   printf("  median: %" PRId64 " ns\n", median);
   printf("  monotonic? %s\n", monotonic ? "yes" : "no");
+  return candidate.steady && monotonic ? median : 0;
 }
 
 struct AffinityScope {
   AffinityScope() {
     if (-1 ==
         sched_getaffinity(0, sizeof(previous_cpu_set_), &previous_cpu_set_)) {
-      perror("sched_getaffinty failed");
+      perror("sched_getaffinity failed");
       abort();
     }
 
@@ -119,7 +129,7 @@ struct AffinityScope {
 
     // Assume the CPU currently scheduled is appropriate, since it was chosen to
     // run the process until now.
-    unsigned cpu = sched_getcpu();
+    int cpu = sched_getcpu();
     if (-1 == cpu) {
       perror("sched_getcpu failed");
       abort();
@@ -147,12 +157,24 @@ struct AffinityScope {
 
 namespace microbe {
 
-void selectTimer() {
+Timer selectTimer() {
   AffinityScope scope;
 
-  for (const auto &timer : gTimers) {
-    evaluateTimer(timer);
+  const Timer *selected = nullptr;
+  int64_t bestMedian = std::numeric_limits<int64_t>::max();
+  for (const auto &candidate : gTimers) {
+    auto median = evaluateTimer(candidate);
+    if (median > 0 && median < bestMedian) {
+      selected = &candidate.timer;
+      bestMedian = median;
+    }
   }
+  if (!selected) {
+    fputs("fatal error: no suitable steady timer\n", stderr);
+    abort();
+  }
+  printf("selected timer: %s\n", selected->name);
+  return *selected;
 }
 
 } // namespace microbe

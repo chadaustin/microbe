@@ -1,7 +1,14 @@
 #pragma once
 
+#include <stdint.h>
+
 namespace microbe {
 
-void selectTimer();
+struct Timer {
+  const char *name;
+  int64_t (*now)(); // Nanoseconds from the timer's epoch.
+};
+
+Timer selectTimer();
 
 }

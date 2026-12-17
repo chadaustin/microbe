@@ -4,12 +4,15 @@
 
 using namespace microbe;
 
-MICROBE(std_string_allocation_small) {
-    printf("outside loop\n");
-    for (auto _ : loop()) {
-        printf("inside loop\n");
-        doNotOptimize(std::string{"small"});
-    }
+namespace {
+// Report the empty loop that defines the clock-overhead reference.
+const BenchmarkRegistrar noOp{"no_op", detail::emptyBenchmark};
+}
+
+MICROBE(std_string_allocation) {
+  for ([[maybe_unused]] auto _ : loop()) {
+    doNotOptimize(std::string(4096, 'x'));
+  }
 }
 
 MICROBE_MAIN();
